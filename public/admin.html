@@ -108,6 +108,18 @@
       <div id="deadline-msg" class="msg"></div>
       <div id="deadlines" style="margin-bottom:24px"></div>
 
+      <h3>☁️ שמירת נתונים בענן</h3>
+      <div id="cloud-status" style="margin-bottom:24px"><span class="badge muted">בודק...</span></div>
+
+      <h3>💾 גיבוי ושחזור</h3>
+      <p class="legend">הגיבוי מוריד קובץ עם כל הנתונים (עובדים, זמינויות, סידורים, תאריכי יעד). מומלץ להוריד גיבוי אחרי כל שינוי משמעותי. שחזור מחליף את <b>כל</b> הנתונים הקיימים בנתוני הקובץ.</p>
+      <div id="backup-msg" class="msg"></div>
+      <div class="row" style="margin-bottom:24px">
+        <button id="backup-btn">⬇️ הורדת גיבוי</button>
+        <button class="secondary" id="restore-btn">⬆️ שחזור מקובץ גיבוי</button>
+        <input type="file" id="restore-file" accept=".json,application/json" style="display:none">
+      </div>
+
       <h3>🔑 סיסמת מנהל</h3>
       <div class="field" style="max-width:300px">
         <label>סיסמת מנהל חדשה</label>
@@ -435,6 +447,63 @@ async function loadDeadlines() {
   });
 }
 
+/* ---------- מצב סנכרון ענן ---------- */
+async function loadCloudStatus() {
+  try {
+    const s = await api('/api/admin/status');
+    let html;
+    if (!s.enabled) {
+      html = '<span class="badge warn">כבוי</span> <span class="legend">הנתונים נשמרים רק על דיסק השרת. ב-Render החינמי הם יימחקו בכל הפעלה מחדש! הגדירו SUPABASE_URL ו-SUPABASE_KEY במשתני הסביבה (הוראות ב-README).</span>';
+    } else if (s.lastError) {
+      html = `<span class="badge danger">שגיאה</span> <span class="legend">${s.lastError}</span>`;
+    } else {
+      const t = s.lastSync ? new Date(s.lastSync).toLocaleString('he-IL') : '—';
+      html = `<span class="badge ok">פעיל ✓</span> <span class="legend">הנתונים מסונכרנים ל-Supabase. סנכרון אחרון: ${t}</span>`;
+    }
+    $('cloud-status').innerHTML = html;
+  } catch {
+    $('cloud-status').innerHTML = '<span class="badge muted">לא זמין</span>';
+  }
+}
+
+/* ---------- גיבוי ושחזור ---------- */
+$('backup-btn').onclick = async () => {
+  try {
+    const res = await fetch('/api/admin/backup', {
+      headers: { Authorization: 'Bearer ' + sessionStorage.getItem(TOKEN_KEY) }
+    });
+    if (!res.ok) throw new Error('שגיאה בהורדת הגיבוי');
+    const blob = await res.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `shift-scheduler-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    showMsg($('backup-msg'), 'הגיבוי הורד ✓ שמרו את הקובץ במקום בטוח', 'ok');
+  } catch (e) {
+    showMsg($('backup-msg'), e.message, 'err');
+  }
+};
+
+$('restore-btn').onclick = () => $('restore-file').click();
+$('restore-file').onchange = async () => {
+  const file = $('restore-file').files[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    if (!confirm('שחזור יחליף את כל הנתונים הקיימים בנתונים מהקובץ. להמשיך?')) return;
+    const data = await api('/api/admin/restore', { method: 'POST', body: { db: parsed } });
+    showMsg($('backup-msg'), `השחזור הושלם ✓ (${data.employees} עובדים, ${data.months} חודשים)`, 'ok');
+    await loadMonth();
+    await loadDeadlines();
+  } catch (e) {
+    showMsg($('backup-msg'), e.message === 'Unexpected token' ? 'הקובץ אינו JSON תקין' : e.message, 'err');
+  } finally {
+    $('restore-file').value = '';
+  }
+};
+
 /* ---------- הגדרות ---------- */
 $('change-pass-btn').onclick = async () => {
   try {
@@ -454,6 +523,7 @@ if (sessionStorage.getItem(TOKEN_KEY)) {
   $('app-view').style.display = 'block';
   loadMonth().catch(() => {});
   loadDeadlines().catch(() => {});
+  loadCloudStatus().catch(() => {});
 } else {
   $('login-view').style.display = 'block';
 }

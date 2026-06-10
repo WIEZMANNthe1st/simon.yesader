@@ -229,6 +229,21 @@ function monthDateKeys(mk) {
   r = await call('/api/admin/month?month=' + month, {});
   assert(r.status === 401, 'אורח חסום מ-API של מנהל');
 
+  /* ===== גיבוי ושחזור ===== */
+  let raw = await fetch(BASE + '/api/admin/backup', { headers: { Authorization: 'Bearer ' + admin } });
+  assert(raw.status === 200 && (raw.headers.get('content-disposition') || '').includes('attachment'), 'הורדת גיבוי כקובץ');
+  const backup = await raw.json();
+  assert(Array.isArray(backup.employees) && backup.employees.length === 8 && backup.months['2026-07'], 'הגיבוי מכיל את כל הנתונים');
+
+  r = await call('/api/admin/restore', { method: 'POST', token: admin, body: { db: { bad: true } } });
+  assert(r.status === 400, 'שחזור מקובץ לא תקין — נדחה');
+  r = await call('/api/admin/restore', { method: 'POST', token: admin, body: { db: backup } });
+  assert(r.status === 200 && r.data.employees === 8, 'שחזור מגיבוי מצליח');
+  r = await call('/api/month?month=' + month, { token: dana });
+  assert(r.data.published && r.data.blocked.length === danaBlocked.length, 'הנתונים שלמים אחרי שחזור');
+  raw = await fetch(BASE + '/api/admin/backup');
+  assert(raw.status === 401, 'אורח חסום מגיבוי');
+
   console.log(failures === 0 ? '\n=== כל הבדיקות עברו ===' : `\n=== ${failures} בדיקות נכשלו ===`);
   process.exitCode = failures === 0 ? 0 : 1;
 })().catch(e => { console.error('שגיאה:', e.message); process.exitCode = 1; });
