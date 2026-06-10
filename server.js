@@ -12,7 +12,8 @@ const path = require('path');
 const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
-const DATA_DIR = path.join(__dirname, 'data');
+// DATA_DIR ניתן לקביעה במשתנה סביבה — למשל דיסק קבוע ב-Render: DATA_DIR=/var/data
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
@@ -71,7 +72,7 @@ const fmtShort = dk => {
 };
 const dayName = dk => DAY_NAMES[parseDate(dk).getDay()];
 
-/* ---------- מסד נתונים (קובץ JSON) ---------- */
+/* ---------- מסד נתונים (קובץ JSON + סנכרון ענן אופציונלי) ---------- */
 let db;
 
 function loadDb() {
@@ -91,11 +92,92 @@ function loadDb() {
   // חודש: { constraints: { empId: { blocked, note } }, schedule, published, deadline }
 }
 
-function saveDb() {
+function writeLocal() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   const tmp = DB_FILE + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8');
   fs.renameSync(tmp, DB_FILE);
+}
+
+function saveDb() {
+  writeLocal();
+  cloudSave();
+}
+
+/* ---------- סנכרון לענן (Supabase) ----------
+ * ב-Render החינמי הדיסק נמחק בכל הפעלה מחדש, לכן הנתונים נשמרים גם
+ * בטבלת kv ב-Supabase (חינמי). מופעל רק אם מוגדרים משתני הסביבה:
+ *   SUPABASE_URL  — כתובת הפרויקט (https://xxxx.supabase.co)
+ *   SUPABASE_KEY  — מפתח service_role (סודי, נשמר רק בשרת)
+ * טבלה נדרשת (פעם אחת, ב-SQL Editor של Supabase):
+ *   create table kv (id text primary key, data jsonb);
+ */
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const SUPABASE_KEY = process.env.SUPABASE_KEY || '';
+const cloudEnabled = !!(SUPABASE_URL && SUPABASE_KEY);
+let cloudStatus = { enabled: cloudEnabled, lastSync: null, lastError: null };
+
+const sbHeaders = () => ({
+  'apikey': SUPABASE_KEY,
+  'Authorization': 'Bearer ' + SUPABASE_KEY,
+  'Content-Type': 'application/json'
+});
+
+async function cloudLoad() {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/kv?id=eq.main&select=data`, { headers: sbHeaders() });
+  if (!res.ok) throw new Error(`טעינה מהענן נכשלה (${res.status}): ${await res.text()}`);
+  const rows = await res.json();
+  return rows.length ? rows[0].data : null;
+}
+
+async function cloudPush() {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/kv`, {
+    method: 'POST',
+    headers: { ...sbHeaders(), 'Prefer': 'resolution=merge-duplicates' },
+    body: JSON.stringify([{ id: 'main', data: db }])
+  });
+  if (!res.ok) throw new Error(`שמירה לענן נכשלה (${res.status}): ${await res.text()}`);
+}
+
+/* שמירות צפופות מאוחדות לדחיפה אחת */
+let cloudSaveTimer = null;
+function cloudSave() {
+  if (!cloudEnabled) return;
+  clearTimeout(cloudSaveTimer);
+  cloudSaveTimer = setTimeout(async () => {
+    try {
+      await cloudPush();
+      cloudStatus.lastSync = new Date().toISOString();
+      cloudStatus.lastError = null;
+    } catch (e) {
+      cloudStatus.lastError = e.message;
+      console.error('✗', e.message);
+    }
+  }, 500);
+}
+
+/* בעליית השרת: הענן הוא מקור האמת */
+async function initCloud() {
+  if (!cloudEnabled) {
+    console.log('ℹ סנכרון ענן כבוי (לא הוגדרו SUPABASE_URL / SUPABASE_KEY) — הנתונים נשמרים בקובץ מקומי בלבד');
+    return;
+  }
+  try {
+    const cloudDb = await cloudLoad();
+    if (cloudDb && cloudDb.settings) {
+      db = cloudDb;
+      writeLocal();
+      cloudStatus.lastSync = new Date().toISOString();
+      console.log('✓ הנתונים נטענו מהענן (Supabase)');
+    } else {
+      await cloudPush();
+      cloudStatus.lastSync = new Date().toISOString();
+      console.log('✓ חיבור לענן הוקם — הנתונים הנוכחיים הועלו אליו');
+    }
+  } catch (e) {
+    cloudStatus.lastError = e.message;
+    console.error('✗ אתחול הענן נכשל — ממשיכים עם הנתונים המקומיים:', e.message);
+  }
 }
 
 function getMonth(monthKey) {
@@ -528,6 +610,11 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { ok: true });
     }
 
+    /* מצב סנכרון הענן */
+    if (p === '/api/admin/status' && method === 'GET') {
+      return sendJson(res, 200, cloudStatus);
+    }
+
     if (p === '/api/admin/deadlines' && method === 'GET') {
       const deadlines = {};
       for (const [mk, m] of Object.entries(db.months)) {
@@ -550,6 +637,36 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, { ok: true, deadline: m.deadline || null });
     }
 
+    /* גיבוי: הורדת כל הנתונים כקובץ JSON */
+    if (p === '/api/admin/backup' && method === 'GET') {
+      const body = JSON.stringify(db, null, 2);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="shift-scheduler-backup-${new Date().toISOString().slice(0, 10)}.json"`,
+        'Cache-Control': 'no-store'
+      });
+      return res.end(body);
+    }
+
+    /* שחזור מגיבוי: מחליף את כל הנתונים */
+    if (p === '/api/admin/restore' && method === 'POST') {
+      const body = await readBody(req);
+      const incoming = body && body.db;
+      if (!incoming || typeof incoming !== 'object' ||
+          !Array.isArray(incoming.employees) ||
+          typeof incoming.months !== 'object' ||
+          !incoming.settings || !incoming.settings.adminPassword) {
+        return sendJson(res, 400, { error: 'קובץ הגיבוי אינו תקין — ודאו שזהו קובץ שהורד מכפתור הגיבוי' });
+      }
+      db = {
+        settings: incoming.settings,
+        employees: incoming.employees,
+        months: incoming.months
+      };
+      saveDb();
+      return sendJson(res, 200, { ok: true, employees: db.employees.length, months: Object.keys(db.months).length });
+    }
+
     if (p === '/api/admin/password' && method === 'POST') {
       const { password } = await readBody(req);
       if (!password || String(password).length < 4) {
@@ -565,21 +682,24 @@ async function handleApi(req, res, url) {
 }
 
 /* ---------- שרת ---------- */
-loadDb();
+(async () => {
+  loadDb();
+  await initCloud();
 
-http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-  try {
-    if (url.pathname.startsWith('/api/')) {
-      await handleApi(req, res, url);
-    } else {
-      serveStatic(res, url.pathname);
+  http.createServer(async (req, res) => {
+    const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    try {
+      if (url.pathname.startsWith('/api/')) {
+        await handleApi(req, res, url);
+      } else {
+        serveStatic(res, url.pathname);
+      }
+    } catch (err) {
+      sendJson(res, 500, { error: 'שגיאת שרת: ' + err.message });
     }
-  } catch (err) {
-    sendJson(res, 500, { error: 'שגיאת שרת: ' + err.message });
-  }
-}).listen(PORT, () => {
-  console.log(`✓ מערכת סידור עבודה פועלת: http://localhost:${PORT}`);
-  console.log(`  דף עובדים:  http://localhost:${PORT}/`);
-  console.log(`  דף ניהול:   http://localhost:${PORT}/admin`);
-});
+  }).listen(PORT, () => {
+    console.log(`✓ מערכת סידור עבודה פועלת: http://localhost:${PORT}`);
+    console.log(`  דף עובדים:  http://localhost:${PORT}/`);
+    console.log(`  דף ניהול:   http://localhost:${PORT}/admin`);
+  });
+})();
