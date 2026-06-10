@@ -18,7 +18,7 @@
   <div class="card">
     <div class="logo-circ">🔑</div>
     <h1>כניסת מנהל</h1>
-    <p class="sub">ניהול עובדים, אילוצים וסידור עבודה</p>
+    <p class="sub">ניהול עובדים, זמינות וסידור עבודה חודשי</p>
     <div class="field">
       <label>סיסמת מנהל</label>
       <input id="login-pass" type="password" autocomplete="off">
@@ -40,14 +40,14 @@
 
   <main>
     <div class="week-nav">
-      <button class="secondary" id="prev-week">→ שבוע קודם</button>
-      <span class="label" id="week-label"></span>
-      <button class="secondary" id="next-week">שבוע הבא ←</button>
+      <button class="secondary" id="prev-month">→ חודש קודם</button>
+      <span class="label" id="month-label"></span>
+      <button class="secondary" id="next-month">חודש הבא ←</button>
     </div>
 
     <div class="tabs">
       <button data-tab="tab-schedule" class="active">סידור עבודה</button>
-      <button data-tab="tab-constraints">אילוצים</button>
+      <button data-tab="tab-constraints">זמינות עובדים</button>
       <button data-tab="tab-employees">עובדים</button>
       <button data-tab="tab-settings">הגדרות</button>
     </div>
@@ -55,7 +55,7 @@
     <!-- ===== טאב סידור ===== -->
     <div class="tab-page active card" id="tab-schedule">
       <div class="row spread">
-        <h2>סידור עבודה <span id="pub-badge"></span></h2>
+        <h2>סידור עבודה לחודש <span id="pub-badge"></span></h2>
         <div class="row">
           <button id="gen-btn">⚡ צור סידור אוטומטי</button>
           <button class="secondary" id="save-sched-btn">💾 שמור</button>
@@ -64,15 +64,15 @@
       </div>
       <div id="sched-msg" class="msg"></div>
       <div id="rule-warn" class="msg"></div>
-      <p class="legend">בכל משמרת שני עובדים. תא אדום = העובד סימן אילוץ למשמרת הזו. כללים מחייבים: עד 4 משמרות בשבוע לעובד, בלי שתי משמרות רצופות (כולל לילה ואז יום למחרת), וכיבוד אילוצים. השיבוץ האוטומטי שומר על כולם ומאזן עומס; סידור ידני שמפר אותם לא יישמר.</p>
+      <p class="legend">בכל משמרת שני עובדים. תא אדום = העובד סימן שאינו זמין למשמרת הזו. כללים מחייבים: עד 4 משמרות בשבוע קלנדרי לעובד (כולל בגבולות בין חודשים), ובלי שתי משמרות רצופות (כולל לילה ואז יום למחרת). השיבוץ האוטומטי שומר על הכללים ומאזן עומס; סידור ידני שמפר אותם לא יישמר.</p>
       <div style="overflow-x:auto; margin-top:12px">
         <table class="shifts" id="sched-table"></table>
       </div>
     </div>
 
-    <!-- ===== טאב אילוצים ===== -->
+    <!-- ===== טאב זמינות ===== -->
     <div class="tab-page card" id="tab-constraints">
-      <h2>אילוצים שהוזנו לשבוע זה</h2>
+      <h2>זמינות שהוגשה לחודש זה</h2>
       <div id="con-status"></div>
       <div style="overflow-x:auto; margin-top:12px">
         <table class="shifts" id="con-table"></table>
@@ -89,14 +89,14 @@
           <input id="new-name" placeholder="למשל: דנה לוי">
         </div>
         <div style="flex:1; min-width:100px">
-          <label>קוד אישי</label>
+          <label>קוד אישי התחלתי</label>
           <input id="new-code" placeholder="ריק = קוד אקראי">
         </div>
         <button id="add-emp-btn">➕ הוספה</button>
       </div>
       <div id="emp-msg" class="msg"></div>
       <table class="emps" id="emp-table"></table>
-      <p class="legend">את הקוד האישי מוסרים לעובד — איתו הוא נכנס לאתר ומזין אילוצים.</p>
+      <p class="legend">את הקוד האישי מוסרים לעובד — איתו הוא נכנס לאתר. העובד יכול לשנות את הקוד בעצמו בדף שלו, ואתם תמיד רואים כאן את הקוד העדכני ויכולים לאפס אותו (עריכה דרך "איפוס קוד").</p>
     </div>
 
     <!-- ===== טאב הגדרות ===== -->
@@ -122,8 +122,8 @@
 <script src="common.js"></script>
 <script>
 const TOKEN_KEY = 'admin_token';
-let weekOffset = 0;
-let state = { employees: [], constraints: {}, schedule: {}, published: false };
+let monthOffset = 0; // 0 = החודש הבא
+let state = { employees: [], constraints: {}, schedule: {}, published: false, adjacent: { weekCounts: {}, prevNight: [], nextDayShift: [] } };
 
 const $ = id => document.getElementById(id);
 const activeEmps = () => state.employees.filter(e => e.active !== false);
@@ -131,6 +131,8 @@ const isBlocked = (empId, key) => {
   const c = state.constraints[empId];
   return !!(c && (c.blocked || []).includes(key));
 };
+
+function curMonthKey() { return monthKeyOfDate(shownMonth(monthOffset)); }
 
 /* ---------- התחברות ---------- */
 $('login-btn').onclick = async () => {
@@ -155,30 +157,30 @@ document.querySelectorAll('.tabs button').forEach(btn => {
   };
 });
 
-/* ---------- טעינת שבוע ---------- */
-function curWeekKey() { return toKey(weekStart(weekOffset)); }
-
-async function loadWeek() {
-  const start = weekStart(weekOffset);
-  $('week-label').textContent = 'שבוע ' + weekLabel(start);
-  state = await api('/api/admin/week?week=' + curWeekKey());
-  renderAll(start);
+/* ---------- טעינת חודש ---------- */
+async function loadMonth() {
+  const m = shownMonth(monthOffset);
+  $('month-label').textContent = `${HEB_MONTHS[m.getMonth()]} ${m.getFullYear()}`;
+  state = await api('/api/admin/month?month=' + curMonthKey());
+  renderAll();
 }
 
-function renderAll(start) {
-  renderSchedule(start);
-  renderConstraints(start);
+function renderAll() {
+  renderSchedule();
+  renderConstraints();
   renderEmployees();
   renderPublish();
 }
 
-/* ---------- עורך הסידור ---------- */
-function renderSchedule(start) {
+/* ---------- עורך הסידור החודשי ---------- */
+function renderSchedule() {
+  const dates = monthDateKeys(curMonthKey());
   let html = `<tr><th>יום</th><th>${SHIFT_LABELS.day}</th><th>${SHIFT_LABELS.night}</th></tr>`;
-  for (let d = 0; d < 7; d++) {
-    html += `<tr><td class="day-name">${DAY_NAMES[d]}<span class="date">${dayDate(start, d)}</span></td>`;
+  for (const dk of dates) {
+    const we = parseDateKey(dk).getDay() >= 5 ? ' weekend' : '';
+    html += `<tr><td class="day-name${we}">${dayNameOf(dk)}<span class="date">${fmtShort(dk)}</span></td>`;
     for (const t of SHIFT_TYPES) {
-      const key = `${d}-${t}`;
+      const key = `${dk}-${t}`;
       const ids = state.schedule[key] || [null, null];
       html += '<td class="editor">';
       for (let slot = 0; slot < 2; slot++) {
@@ -189,7 +191,7 @@ function renderSchedule(start) {
                    <option value="">— ריק —</option>` +
           activeEmps().map(e =>
             `<option value="${e.id}" ${e.id === cur ? 'selected' : ''}>
-               ${e.name}${isBlocked(e.id, key) ? ' ⚠️ (אילוץ)' : ''}</option>`).join('') +
+               ${e.name}${isBlocked(e.id, key) ? ' ⚠️ (לא זמין/ה)' : ''}</option>`).join('') +
           '</select>';
       }
       html += '</td>';
@@ -202,7 +204,7 @@ function renderSchedule(start) {
       const { key, slot } = sel.dataset;
       if (!state.schedule[key]) state.schedule[key] = [null, null];
       state.schedule[key][+slot] = sel.value || null;
-      renderSchedule(weekStart(weekOffset));
+      renderSchedule();
     };
   });
   renderRuleWarnings();
@@ -212,30 +214,39 @@ function renderSchedule(start) {
 function clientViolations(sched) {
   const nameOf = id => (state.employees.find(e => e.id === id) || { name: '?' }).name;
   const msgs = [];
-  const counts = {};
-  for (let d = 0; d < 7; d++) {
+  const dates = monthDateKeys(curMonthKey());
+  const adj = state.adjacent || { weekCounts: {}, prevNight: [], nextDayShift: [] };
+
+  const weekCount = {};
+  const bump = (id, wk) => {
+    if (!weekCount[id]) weekCount[id] = { ...(adj.weekCounts[id] || {}) };
+    weekCount[id][wk] = (weekCount[id][wk] || 0) + 1;
+  };
+
+  for (const dk of dates) {
+    const wk = weekKeyOf(dk);
     for (const t of SHIFT_TYPES) {
-      const ids = sched[`${d}-${t}`] || [];
-      if (ids[0] && ids[0] === ids[1]) msgs.push(`${nameOf(ids[0])} משובץ/ת פעמיים באותה משמרת (${DAY_NAMES[d]})`);
-      ids.forEach(id => { if (id) counts[id] = (counts[id] || 0) + 1; });
+      const ids = sched[`${dk}-${t}`] || [];
+      if (ids[0] && ids[0] === ids[1]) msgs.push(`${nameOf(ids[0])} משובץ/ת פעמיים באותה משמרת (${fmtShort(dk)})`);
+      ids.forEach(id => { if (id) bump(id, wk); });
     }
   }
-  for (const [id, c] of Object.entries(counts)) {
-    if (c > MAX_SHIFTS_PER_WEEK) msgs.push(`${nameOf(id)}: ${c} משמרות — המקסימום הוא ${MAX_SHIFTS_PER_WEEK} בשבוע`);
+  for (const [id, weeks] of Object.entries(weekCount)) {
+    for (const [wk, c] of Object.entries(weeks)) {
+      if (c > MAX_SHIFTS_PER_WEEK) msgs.push(`${nameOf(id)}: ${c} משמרות בשבוע שמתחיל ב-${fmtShort(wk)} — המקסימום הוא ${MAX_SHIFTS_PER_WEEK}`);
+    }
   }
-  for (let d = 0; d < 7; d++) {
-    const day = sched[`${d}-day`] || [], night = sched[`${d}-night`] || [];
+  dates.forEach((dk, i) => {
+    const day = sched[`${dk}-day`] || [], night = sched[`${dk}-night`] || [];
     for (const id of day) {
-      if (id && night.includes(id)) msgs.push(`${nameOf(id)}: שתי משמרות רצופות ביום ${DAY_NAMES[d]}`);
+      if (id && night.includes(id)) msgs.push(`${nameOf(id)}: שתי משמרות רצופות ב-${fmtShort(dk)}`);
+      if (id && i === 0 && adj.prevNight.includes(id)) msgs.push(`${nameOf(id)}: לילה אחרון של החודש הקודם ומיד יום ב-${fmtShort(dk)}`);
     }
-    if (d < 6) {
-      for (const id of night) {
-        if (id && (sched[`${d + 1}-day`] || []).includes(id)) {
-          msgs.push(`${nameOf(id)}: לילה ${DAY_NAMES[d]} ומיד יום ${DAY_NAMES[d + 1]} — משמרות רצופות`);
-        }
-      }
+    const nextDay = i < dates.length - 1 ? (sched[`${dates[i + 1]}-day`] || []) : adj.nextDayShift;
+    for (const id of night) {
+      if (id && nextDay.includes(id)) msgs.push(`${nameOf(id)}: לילה ${fmtShort(dk)} ומיד יום למחרת — משמרות רצופות`);
     }
-  }
+  });
   return msgs;
 }
 
@@ -256,13 +267,13 @@ $('gen-btn').onclick = async () => {
     return showMsg($('sched-msg'), 'אין עובדים פעילים — הוסיפו עובדים בטאב "עובדים"', 'err');
   }
   try {
-    const data = await api('/api/admin/generate', { method: 'POST', body: { week: curWeekKey() } });
+    const data = await api('/api/admin/generate', { method: 'POST', body: { month: curMonthKey() } });
     state.schedule = data.schedule;
-    renderSchedule(weekStart(weekOffset));
+    renderSchedule();
     if (data.unfilled.length) {
       showMsg($('sched-msg'), `הסידור נוצר, אבל ${data.unfilled.length} משבצות נותרו ריקות (אין מספיק עובדים פנויים) — השלימו ידנית`, 'warn');
     } else {
-      showMsg($('sched-msg'), 'הסידור נוצר בהצלחה — אפשר לערוך ידנית ואז לשמור ולפרסם ✓', 'ok');
+      showMsg($('sched-msg'), 'הסידור לחודש נוצר בהצלחה — אפשר לערוך ידנית ואז לשמור ולפרסם ✓', 'ok');
     }
   } catch (e) {
     showMsg($('sched-msg'), e.message, 'err');
@@ -271,7 +282,7 @@ $('gen-btn').onclick = async () => {
 
 $('save-sched-btn').onclick = async () => {
   try {
-    await api('/api/admin/schedule', { method: 'POST', body: { week: curWeekKey(), schedule: state.schedule } });
+    await api('/api/admin/schedule', { method: 'POST', body: { month: curMonthKey(), schedule: state.schedule } });
     showMsg($('sched-msg'), 'הסידור נשמר ✓', 'ok');
   } catch (e) {
     showMsg($('sched-msg'), e.message, 'err');
@@ -287,8 +298,8 @@ function renderPublish() {
 
 $('publish-btn').onclick = async () => {
   try {
-    await api('/api/admin/schedule', { method: 'POST', body: { week: curWeekKey(), schedule: state.schedule } });
-    await api('/api/admin/publish', { method: 'POST', body: { week: curWeekKey(), published: !state.published } });
+    await api('/api/admin/schedule', { method: 'POST', body: { month: curMonthKey(), schedule: state.schedule } });
+    await api('/api/admin/publish', { method: 'POST', body: { month: curMonthKey(), published: !state.published } });
     state.published = !state.published;
     renderPublish();
     showMsg($('sched-msg'), state.published ? 'הסידור פורסם — העובדים רואים אותו עכשיו ✓' : 'הפרסום בוטל', 'ok');
@@ -297,20 +308,21 @@ $('publish-btn').onclick = async () => {
   }
 };
 
-/* ---------- טאב אילוצים ---------- */
-function renderConstraints(start) {
+/* ---------- טאב זמינות ---------- */
+function renderConstraints() {
   const emps = activeEmps();
   const submitted = emps.filter(e => state.constraints[e.id]);
   $('con-status').innerHTML = emps.map(e =>
     `<span class="badge ${state.constraints[e.id] ? 'ok' : 'warn'}" style="margin:2px">
-       ${e.name} ${state.constraints[e.id] ? '✓' : '— טרם הזין/ה'}</span>`).join(' ') +
-    `<p class="legend">${submitted.length} מתוך ${emps.length} עובדים הזינו אילוצים לשבוע זה.</p>`;
+       ${e.name} ${state.constraints[e.id] ? '✓' : '— טרם הגיש/ה'}</span>`).join(' ') +
+    `<p class="legend">${submitted.length} מתוך ${emps.length} עובדים הגישו זמינות לחודש זה.</p>`;
 
+  const dates = monthDateKeys(curMonthKey());
   let html = '<tr><th>משמרת</th>' + emps.map(e => `<th>${e.name}</th>`).join('') + '</tr>';
-  for (let d = 0; d < 7; d++) {
+  for (const dk of dates) {
     for (const t of SHIFT_TYPES) {
-      const key = `${d}-${t}`;
-      html += `<tr><td class="day-name">${DAY_NAMES[d]} ${dayDate(start, d)} · ${t === 'day' ? 'יום' : 'לילה'}</td>`;
+      const key = `${dk}-${t}`;
+      html += `<tr><td class="day-name">${dayNameOf(dk)} ${fmtShort(dk)} · ${t === 'day' ? 'יום' : 'לילה'}</td>`;
       html += emps.map(e =>
         isBlocked(e.id, key) ? '<td class="b">✗</td>' : '<td class="ok-mark">✓</td>').join('');
       html += '</tr>';
@@ -338,6 +350,7 @@ function renderEmployees() {
         <td><span class="code">${e.code}</span></td>
         <td>${e.active !== false ? '<span class="badge ok">פעיל</span>' : '<span class="badge muted">מושבת</span>'}</td>
         <td style="text-align:left">
+          <button class="small secondary" data-act="reset" data-id="${e.id}">איפוס קוד</button>
           <button class="small secondary" data-act="toggle" data-id="${e.id}">${e.active !== false ? 'השבתה' : 'הפעלה'}</button>
           <button class="small danger" data-act="del" data-id="${e.id}">מחיקה</button>
         </td>
@@ -350,10 +363,14 @@ function renderEmployees() {
         if (btn.dataset.act === 'del') {
           if (!confirm(`למחוק את ${emp.name} לצמיתות?`)) return;
           await api('/api/admin/employee/' + emp.id, { method: 'DELETE' });
+        } else if (btn.dataset.act === 'reset') {
+          const code = prompt(`קוד חדש עבור ${emp.name} (לפחות 4 תווים):`);
+          if (!code) return;
+          await api('/api/admin/employee/' + emp.id, { method: 'PUT', body: { code } });
         } else {
           await api('/api/admin/employee/' + emp.id, { method: 'PUT', body: { active: emp.active === false } });
         }
-        await loadWeek();
+        await loadMonth();
       } catch (e) {
         showMsg($('emp-msg'), e.message, 'err');
       }
@@ -368,7 +385,7 @@ $('add-emp-btn').onclick = async () => {
     }});
     $('new-name').value = ''; $('new-code').value = '';
     showMsg($('emp-msg'), 'העובד נוסף ✓', 'ok');
-    await loadWeek();
+    await loadMonth();
   } catch (e) {
     showMsg($('emp-msg'), e.message, 'err');
   }
@@ -379,10 +396,9 @@ async function loadDeadlines() {
   const deadlines = await api('/api/admin/deadlines');
   const now = new Date();
   let html = '';
-  // החודש הנוכחי + 3 הבאים
   for (let i = 0; i < 4; i++) {
     const m = new Date(now.getFullYear(), now.getMonth() + i, 1);
-    const mk = `${m.getFullYear()}-${String(m.getMonth() + 1).padStart(2, '0')}`;
+    const mk = monthKeyOfDate(m);
     html += `
       <div class="row" style="margin-bottom:8px">
         <span style="min-width:120px; font-weight:700">${HEB_MONTHS[m.getMonth()]} ${m.getFullYear()}</span>
@@ -431,12 +447,12 @@ $('change-pass-btn').onclick = async () => {
 };
 
 /* ---------- ניווט ואתחול ---------- */
-$('prev-week').onclick = () => { weekOffset--; loadWeek(); };
-$('next-week').onclick = () => { weekOffset++; loadWeek(); };
+$('prev-month').onclick = () => { monthOffset--; loadMonth(); };
+$('next-month').onclick = () => { monthOffset++; loadMonth(); };
 
 if (sessionStorage.getItem(TOKEN_KEY)) {
   $('app-view').style.display = 'block';
-  loadWeek().catch(() => {});
+  loadMonth().catch(() => {});
   loadDeadlines().catch(() => {});
 } else {
   $('login-view').style.display = 'block';

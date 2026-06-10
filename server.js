@@ -2,6 +2,9 @@
  * מערכת סידור עבודה — שרת
  * אין תלויות חיצוניות: Node.js בלבד (גרסה 18 ומעלה)
  * הרצה:  node server.js
+ *
+ * הכול מתנהל ברמה חודשית: עובדים מגישים זמינות לחודש,
+ * והמנהל יוצר, עורך ומפרסם סידור עבודה לחודש שלם.
  */
 const http = require('http');
 const fs = require('fs');
@@ -13,24 +16,60 @@ const DATA_DIR = path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
-const DAYS = 7;                 // ראשון–שבת
 const SHIFT_TYPES = ['day', 'night']; // 07:00–19:00, 19:00–07:00
-const SLOTS_PER_SHIFT = 2;      // שני עובדים בכל משמרת
+const SLOTS_PER_SHIFT = 2;            // שני עובדים בכל משמרת
 
 /* כללי המערכת */
-const MAX_SHIFTS_PER_WEEK = 4;          // עובד לא עובד יותר מ-4 משמרות בשבוע
+const MAX_SHIFTS_PER_WEEK = 4;          // עובד לא עובד יותר מ-4 משמרות בשבוע קלנדרי (ראשון–שבת)
 const MAX_BLOCKED_DAYS_PER_MONTH = 8;   // עובד יכול לחסום עד 8 ימים בחודש
+const MIN_CODE_LENGTH = 4;
 
 const DAY_NAMES = ['ראשון', 'שני', 'שלישי', 'רביעי', 'חמישי', 'שישי', 'שבת'];
 const HEB_MONTHS = ['ינואר', 'פברואר', 'מרץ', 'אפריל', 'מאי', 'יוני', 'יולי', 'אוגוסט', 'ספטמבר', 'אוקטובר', 'נובמבר', 'דצמבר'];
 
-/* תאריך של יום d (0–6) בשבוע שמתחיל ב-weekKey */
-function dayDateOf(weekKey, d) {
-  const [y, m, dd] = weekKey.split('-').map(Number);
-  return new Date(y, m - 1, dd + d);
+/* ---------- עזרי תאריכים (מפתח תאריך: 'YYYY-MM-DD') ---------- */
+const pad = n => String(n).padStart(2, '0');
+const dateKeyOf = dt => `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+
+function parseDate(dk) {
+  const [y, m, d] = dk.split('-').map(Number);
+  return new Date(y, m - 1, d);
 }
-const dateKeyOf = dt => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
-const monthKeyOf = dt => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}`;
+
+function monthDates(monthKey) {
+  const [y, m] = monthKey.split('-').map(Number);
+  const n = new Date(y, m, 0).getDate();
+  return Array.from({ length: n }, (_, i) => `${monthKey}-${pad(i + 1)}`);
+}
+
+function addDays(dk, n) {
+  const dt = parseDate(dk);
+  dt.setDate(dt.getDate() + n);
+  return dateKeyOf(dt);
+}
+
+/* יום ראשון של השבוע שהתאריך שייך אליו */
+function weekKeyOf(dk) {
+  const dt = parseDate(dk);
+  dt.setDate(dt.getDate() - dt.getDay());
+  return dateKeyOf(dt);
+}
+
+function shiftMonth(monthKey, n) {
+  const [y, m] = monthKey.split('-').map(Number);
+  const dt = new Date(y, m - 1 + n, 1);
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}`;
+}
+
+const fmtDate = dk => {
+  const [y, m, d] = dk.split('-').map(Number);
+  return `${d}.${m}.${y}`;
+};
+const fmtShort = dk => {
+  const [, m, d] = dk.split('-').map(Number);
+  return `${d}.${m}`;
+};
+const dayName = dk => DAY_NAMES[parseDate(dk).getDay()];
 
 /* ---------- מסד נתונים (קובץ JSON) ---------- */
 let db;
@@ -42,14 +81,14 @@ function loadDb() {
     db = {
       settings: { adminPassword: process.env.ADMIN_PASSWORD || '1234' },
       employees: [],
-      weeks: {}
+      months: {}
     };
     saveDb();
   }
   if (!db.settings) db.settings = { adminPassword: '1234' };
   if (!db.employees) db.employees = [];
-  if (!db.weeks) db.weeks = {};      // לוחות שבועיים: { schedule, published }
-  if (!db.months) db.months = {};    // אילוצים חודשיים: { constraints: { empId: { blocked, note } } }
+  if (!db.months) db.months = {};
+  // חודש: { constraints: { empId: { blocked, note } }, schedule, published, deadline }
 }
 
 function saveDb() {
@@ -59,33 +98,21 @@ function saveDb() {
   fs.renameSync(tmp, DB_FILE);
 }
 
-function getWeek(weekKey) {
-  if (!db.weeks[weekKey]) {
-    db.weeks[weekKey] = { schedule: {}, published: false };
-  }
-  return db.weeks[weekKey];
-}
-
 function getMonth(monthKey) {
   if (!db.months[monthKey]) {
-    db.months[monthKey] = { constraints: {} };
+    db.months[monthKey] = { constraints: {}, schedule: {}, published: false };
   }
-  return db.months[monthKey];
+  const m = db.months[monthKey];
+  if (!m.constraints) m.constraints = {};
+  if (!m.schedule) m.schedule = {};
+  return m;
 }
 
-/* האילוצים החודשיים של עובד, מתורגמים למפתחות של שבוע נתון ('0-day' וכו') */
-function blockedSetForWeek(empId, weekKey) {
-  const s = new Set();
-  for (let d = 0; d < DAYS; d++) {
-    const dt = dayDateOf(weekKey, d);
-    const entry = (db.months[monthKeyOf(dt)] || { constraints: {} }).constraints[empId];
-    if (!entry) continue;
-    const dk = dateKeyOf(dt);
-    for (const type of SHIFT_TYPES) {
-      if ((entry.blocked || []).includes(`${dk}-${type}`)) s.add(`${d}-${type}`);
-    }
-  }
-  return s;
+/* האם עבר תאריך היעד להגשת זמינות לחודש (יום היעד עצמו עדיין פתוח) */
+function isMonthLocked(monthKey) {
+  const m = db.months[monthKey];
+  if (!m || !m.deadline) return false;
+  return new Date() >= parseDate(addDays(m.deadline, 1));
 }
 
 /* ---------- אימות ---------- */
@@ -103,37 +130,71 @@ function getAuth(req) {
   return t ? tokens.get(t) : null;
 }
 
-/* ---------- אלגוריתם שיבוץ אוטומטי ----------
+/* ---------- הקשר מחודשים שכנים (לכללי שבוע ורצף בגבולות החודש) ---------- */
+function adjacentContext(monthKey) {
+  const weekCounts = {}; // empId -> { weekKey: count }
+  const bump = (id, wk) => {
+    if (!weekCounts[id]) weekCounts[id] = {};
+    weekCounts[id][wk] = (weekCounts[id][wk] || 0) + 1;
+  };
+  for (const adj of [shiftMonth(monthKey, -1), shiftMonth(monthKey, 1)]) {
+    const sched = (db.months[adj] || {}).schedule || {};
+    for (const [key, ids] of Object.entries(sched)) {
+      const wk = weekKeyOf(key.slice(0, 10));
+      (ids || []).forEach(id => { if (id) bump(id, wk); });
+    }
+  }
+  const dates = monthDates(monthKey);
+  const prevSched = (db.months[shiftMonth(monthKey, -1)] || {}).schedule || {};
+  const nextSched = (db.months[shiftMonth(monthKey, 1)] || {}).schedule || {};
+  return {
+    weekCounts,
+    prevNight: prevSched[`${addDays(dates[0], -1)}-night`] || [],
+    nextDayShift: nextSched[`${addDays(dates[dates.length - 1], 1)}-day`] || []
+  };
+}
+
+/* ---------- אלגוריתם שיבוץ אוטומטי לחודש ----------
  * כללים קשיחים:
  *   - לא משבצים עובד למשמרת שסימן בה אילוץ.
- *   - מקסימום 4 משמרות בשבוע לעובד.
- *   - לא משבצים עובד לשתי משמרות רצופות:
- *     לא שתי משמרות באותו יום, ולא משמרת יום מיד אחרי לילה.
- * הוגנות: מי שעבד הכי מעט משובץ ראשון, עם איזון משני של משמרות לילה.
+ *   - מקסימום 4 משמרות בשבוע קלנדרי (כולל שיבוצים מחודשים שכנים).
+ *   - בלי שתי משמרות רצופות: לא שתיים באותו יום, ולא לילה ומיד אחריו יום למחרת
+ *     (גם בגבול שבין חודשים).
+ * הוגנות: מי שעבד הכי מעט החודש משובץ ראשון, עם איזון משני של לילות.
  */
-function generateSchedule(weekKey) {
+function generateMonthSchedule(monthKey) {
+  const m = getMonth(monthKey);
   const employees = db.employees.filter(e => e.active !== false);
-  const blockedCache = {};
-  const blockedOf = id => blockedCache[id] || (blockedCache[id] = blockedSetForWeek(id, weekKey));
+  const dates = monthDates(monthKey);
+  const ctx = adjacentContext(monthKey);
+  const blockedOf = {};
+  employees.forEach(e => {
+    blockedOf[e.id] = new Set((m.constraints[e.id] || {}).blocked || []);
+  });
 
   function attempt() {
     const schedule = {};
-    const total = {}, nights = {};
-    employees.forEach(e => { total[e.id] = 0; nights[e.id] = 0; });
-    const assignedTo = key => schedule[key] || [];
+    const total = {}, nights = {}, weekCount = {};
+    employees.forEach(e => {
+      total[e.id] = 0; nights[e.id] = 0;
+      weekCount[e.id] = { ...(ctx.weekCounts[e.id] || {}) };
+    });
 
-    for (let d = 0; d < DAYS; d++) {
+    dates.forEach((dk, i) => {
+      const wk = weekKeyOf(dk);
       for (const type of SHIFT_TYPES) {
-        const key = `${d}-${type}`;
+        const key = `${dk}-${type}`;
+        const prevNightIds = i > 0 ? (schedule[`${dates[i - 1]}-night`] || []) : ctx.prevNight;
         const eligible = employees.filter(e => {
-          if (blockedOf(e.id).has(key)) return false;
-          if (total[e.id] >= MAX_SHIFTS_PER_WEEK) return false;
+          if (blockedOf[e.id].has(key)) return false;
+          if ((weekCount[e.id][wk] || 0) >= MAX_SHIFTS_PER_WEEK) return false;
           const otherType = type === 'day' ? 'night' : 'day';
-          if (assignedTo(`${d}-${otherType}`).includes(e.id)) return false;
-          if (type === 'day' && d > 0 && assignedTo(`${d - 1}-night`).includes(e.id)) return false;
+          if ((schedule[`${dk}-${otherType}`] || []).includes(e.id)) return false;
+          if (type === 'day' && prevNightIds.includes(e.id)) return false;
+          if (type === 'night' && i === dates.length - 1 && ctx.nextDayShift.includes(e.id)) return false;
           return true;
         });
-        // מיון לפי הוגנות: סה"כ משמרות, אחר כך מספר לילות, אחר כך אקראי
+        // מיון לפי הוגנות: סה"כ משמרות החודש, אחר כך לילות, אחר כך אקראי
         eligible.sort((a, b) =>
           (total[a.id] - total[b.id]) ||
           (type === 'night' ? (nights[a.id] - nights[b.id]) : 0) ||
@@ -142,11 +203,15 @@ function generateSchedule(weekKey) {
         const picked = eligible.slice(0, SLOTS_PER_SHIFT).map(e => e.id);
         while (picked.length < SLOTS_PER_SHIFT) picked.push(null);
         picked.forEach(id => {
-          if (id) { total[id]++; if (type === 'night') nights[id]++; }
+          if (id) {
+            total[id]++;
+            if (type === 'night') nights[id]++;
+            weekCount[id][wk] = (weekCount[id][wk] || 0) + 1;
+          }
         });
         schedule[key] = picked;
       }
-    }
+    });
 
     const unfilled = Object.entries(schedule)
       .filter(([, ids]) => ids.includes(null)).map(([k]) => k);
@@ -162,67 +227,62 @@ function generateSchedule(weekKey) {
   return best;
 }
 
-/* בדיקת חוקיות של סידור (גם לעריכה ידנית) — מחזירה רשימת הפרות בעברית */
-function scheduleViolations(schedule) {
+/* בדיקת חוקיות של סידור חודשי (גם לעריכה ידנית) — מחזירה רשימת הפרות בעברית */
+function monthViolations(monthKey, schedule) {
   const nameOf = id => (db.employees.find(e => e.id === id) || { name: '?' }).name;
   const msgs = [];
-  const counts = {};
+  const dates = monthDates(monthKey);
+  const ctx = adjacentContext(monthKey);
 
-  for (let d = 0; d < DAYS; d++) {
+  // ספירת משמרות לפי שבוע קלנדרי (כולל חודשים שכנים)
+  const weekCount = {};
+  const bump = (id, wk) => {
+    if (!weekCount[id]) weekCount[id] = { ...(ctx.weekCounts[id] || {}) };
+    weekCount[id][wk] = (weekCount[id][wk] || 0) + 1;
+  };
+
+  for (const dk of dates) {
+    const wk = weekKeyOf(dk);
     for (const type of SHIFT_TYPES) {
-      const ids = schedule[`${d}-${type}`] || [];
+      const ids = schedule[`${dk}-${type}`] || [];
       if (ids[0] && ids[0] === ids[1]) {
-        msgs.push(`${nameOf(ids[0])} משובץ/ת פעמיים באותה משמרת (${DAY_NAMES[d]})`);
+        msgs.push(`${nameOf(ids[0])} משובץ/ת פעמיים באותה משמרת (${dayName(dk)} ${fmtShort(dk)})`);
       }
-      ids.forEach(id => { if (id) counts[id] = (counts[id] || 0) + 1; });
+      ids.forEach(id => { if (id) bump(id, wk); });
     }
   }
 
-  for (const [id, c] of Object.entries(counts)) {
-    if (c > MAX_SHIFTS_PER_WEEK) {
-      msgs.push(`${nameOf(id)} משובץ/ת ל-${c} משמרות — המקסימום הוא ${MAX_SHIFTS_PER_WEEK} בשבוע`);
+  for (const [id, weeks] of Object.entries(weekCount)) {
+    for (const [wk, c] of Object.entries(weeks)) {
+      if (c > MAX_SHIFTS_PER_WEEK) {
+        msgs.push(`${nameOf(id)} משובץ/ת ל-${c} משמרות בשבוע שמתחיל ב-${fmtShort(wk)} — המקסימום הוא ${MAX_SHIFTS_PER_WEEK}`);
+      }
     }
   }
 
-  for (let d = 0; d < DAYS; d++) {
-    const day = schedule[`${d}-day`] || [];
-    const night = schedule[`${d}-night`] || [];
+  dates.forEach((dk, i) => {
+    const day = schedule[`${dk}-day`] || [];
+    const night = schedule[`${dk}-night`] || [];
     for (const id of day) {
       if (id && night.includes(id)) {
-        msgs.push(`${nameOf(id)} משובץ/ת לשתי משמרות רצופות ביום ${DAY_NAMES[d]}`);
+        msgs.push(`${nameOf(id)} משובץ/ת לשתי משמרות רצופות ב${dayName(dk)} ${fmtShort(dk)}`);
       }
     }
-    if (d < DAYS - 1) {
-      for (const id of night) {
-        if (id && (schedule[`${d + 1}-day`] || []).includes(id)) {
-          msgs.push(`${nameOf(id)} משובץ/ת ללילה של ${DAY_NAMES[d]} ומיד אחריו למשמרת יום של ${DAY_NAMES[d + 1]} — משמרות רצופות`);
-        }
+    const nextDay = i < dates.length - 1 ? (schedule[`${dates[i + 1]}-day`] || []) : ctx.nextDayShift;
+    for (const id of night) {
+      if (id && nextDay.includes(id)) {
+        msgs.push(`${nameOf(id)} משובץ/ת ללילה של ${fmtShort(dk)} ומיד אחריו למשמרת יום — משמרות רצופות`);
       }
+    }
+  });
+  // גבול עם החודש הקודם: לילה אחרון של החודש הקודם → יום ראשון של החודש הזה
+  for (const id of schedule[`${dates[0]}-day`] || []) {
+    if (id && ctx.prevNight.includes(id)) {
+      msgs.push(`${nameOf(id)} משובץ/ת ללילה האחרון של החודש הקודם ומיד למשמרת יום ב-${fmtShort(dates[0])} — משמרות רצופות`);
     }
   }
 
   return msgs;
-}
-
-/* האם עבר תאריך היעד להגשת זמינות לחודש (יום היעד עצמו עדיין פתוח) */
-function isMonthLocked(monthKey) {
-  const m = db.months[monthKey];
-  if (!m || !m.deadline) return false;
-  const [y, mo, d] = m.deadline.split('-').map(Number);
-  return new Date() >= new Date(y, mo - 1, d + 1);
-}
-
-const fmtDate = key => {
-  const [y, mo, d] = key.split('-').map(Number);
-  return `${d}.${mo}.${y}`;
-};
-
-/* שבועות (לפי מפתח יום ראשון) שנוגעים בחודש נתון */
-function weekTouchesMonth(weekKey, monthKey) {
-  for (let d = 0; d < DAYS; d++) {
-    if (monthKeyOf(dayDateOf(weekKey, d)) === monthKey) return true;
-  }
-  return false;
 }
 
 /* ---------- עזרי HTTP ---------- */
@@ -240,7 +300,7 @@ function readBody(req) {
     let data = '';
     req.on('data', c => {
       data += c;
-      if (data.length > 1e6) { reject(new Error('body too large')); req.destroy(); }
+      if (data.length > 2e6) { reject(new Error('body too large')); req.destroy(); }
     });
     req.on('end', () => {
       try { resolve(data ? JSON.parse(data) : {}); }
@@ -270,7 +330,7 @@ function serveStatic(res, urlPath) {
   });
 }
 
-const WEEK_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MONTH_RE = /^\d{4}-\d{2}$/;
 const BLOCKED_KEY_RE = /^(\d{4}-\d{2}-\d{2})-(day|night)$/;
 
@@ -303,27 +363,24 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { token: newToken({ role: 'admin' }) });
   }
 
-  /* --- עובד מחובר: זמינות ברמה חודשית --- */
+  /* --- עובד מחובר --- */
   if (p === '/api/month' && method === 'GET') {
     if (!auth || auth.role !== 'employee') return sendJson(res, 401, { error: 'לא מחובר' });
     const monthKey = url.searchParams.get('month');
     if (!MONTH_RE.test(monthKey || '')) return sendJson(res, 400, { error: 'חודש לא תקין' });
-    const mine = getMonth(monthKey).constraints[auth.empId] || { blocked: [], note: '' };
+    const m = getMonth(monthKey);
+    const mine = m.constraints[auth.empId] || { blocked: [], note: '' };
     const names = {};
     db.employees.forEach(e => { names[e.id] = e.name; });
-    // סידורים מפורסמים של שבועות שנוגעים בחודש הזה
-    const publishedWeeks = Object.entries(db.weeks)
-      .filter(([wk, w]) => w.published && weekTouchesMonth(wk, monthKey))
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([wk, w]) => ({ week: wk, schedule: w.schedule }));
     return sendJson(res, 200, {
       blocked: mine.blocked || [],
       note: mine.note || '',
-      publishedWeeks,
+      published: !!m.published,
+      schedule: m.published ? m.schedule : null,
       names,
       myId: auth.empId,
       maxBlockedDays: MAX_BLOCKED_DAYS_PER_MONTH,
-      deadline: (db.months[monthKey] || {}).deadline || null,
+      deadline: m.deadline || null,
       locked: isMonthLocked(monthKey)
     });
   }
@@ -343,17 +400,17 @@ async function handleApi(req, res, url) {
     // ניקוי: רק מפתחות תקינים של תאריכים בתוך החודש הזה
     const cleanBlocked = (Array.isArray(blocked) ? blocked : [])
       .filter(k => {
-        const m = typeof k === 'string' && k.match(BLOCKED_KEY_RE);
-        return m && m[1].startsWith(monthKey + '-');
+        const mt = typeof k === 'string' && k.match(BLOCKED_KEY_RE);
+        return mt && mt[1].startsWith(monthKey + '-');
       })
       .slice(0, 62);
 
     // אכיפת המגבלה: עד 8 ימים חסומים בחודש (יום נספר פעם אחת)
     const days = new Set(cleanBlocked.map(k => k.slice(0, 10)));
     if (days.size > MAX_BLOCKED_DAYS_PER_MONTH) {
-      const m = parseInt(monthKey.slice(5), 10) - 1;
+      const mIdx = parseInt(monthKey.slice(5), 10) - 1;
       return sendJson(res, 400, {
-        error: `אפשר לחסום עד ${MAX_BLOCKED_DAYS_PER_MONTH} ימים בחודש ${HEB_MONTHS[m]} — סימנתם ${days.size} ימים. הסירו חסימות ונסו שוב.`
+        error: `אפשר לחסום עד ${MAX_BLOCKED_DAYS_PER_MONTH} ימים בחודש ${HEB_MONTHS[mIdx]} — סימנתם ${days.size} ימים. הסירו חסימות ונסו שוב.`
       });
     }
 
@@ -366,46 +423,37 @@ async function handleApi(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
+  /* שינוי קוד אישי על ידי העובד עצמו */
+  if (p === '/api/my/code' && method === 'POST') {
+    if (!auth || auth.role !== 'employee') return sendJson(res, 401, { error: 'לא מחובר' });
+    const { code } = await readBody(req);
+    if (!code || String(code).length < MIN_CODE_LENGTH) {
+      return sendJson(res, 400, { error: `הקוד חייב להכיל לפחות ${MIN_CODE_LENGTH} תווים` });
+    }
+    const emp = db.employees.find(e => e.id === auth.empId);
+    if (!emp) return sendJson(res, 404, { error: 'עובד לא נמצא' });
+    emp.code = String(code).slice(0, 20);
+    saveDb();
+    return sendJson(res, 200, { ok: true });
+  }
+
   /* --- מנהל --- */
   if (p.startsWith('/api/admin/')) {
     if (p !== '/api/admin/login') {
       if (!auth || auth.role !== 'admin') return sendJson(res, 401, { error: 'לא מחובר כמנהל' });
     }
 
-    if (p === '/api/admin/week' && method === 'GET') {
-      const weekKey = url.searchParams.get('week');
-      if (!WEEK_RE.test(weekKey || '')) return sendJson(res, 400, { error: 'שבוע לא תקין' });
-      const week = getWeek(weekKey);
-
-      // החודשים שהשבוע נוגע בהם
-      const monthKeys = [...new Set(
-        Array.from({ length: DAYS }, (_, d) => monthKeyOf(dayDateOf(weekKey, d))))];
-
-      // תרגום הזמינות החודשית של כל עובד למפתחות השבוע
-      const constraints = {};
-      for (const e of db.employees) {
-        let submitted = false;
-        const notes = [];
-        for (const mk of monthKeys) {
-          const entry = (db.months[mk] || { constraints: {} }).constraints[e.id];
-          if (entry) {
-            submitted = true;
-            if (entry.note) notes.push(entry.note);
-          }
-        }
-        if (submitted) {
-          constraints[e.id] = {
-            blocked: [...blockedSetForWeek(e.id, weekKey)],
-            note: notes.join(' | ')
-          };
-        }
-      }
-
+    if (p === '/api/admin/month' && method === 'GET') {
+      const monthKey = url.searchParams.get('month');
+      if (!MONTH_RE.test(monthKey || '')) return sendJson(res, 400, { error: 'חודש לא תקין' });
+      const m = getMonth(monthKey);
       return sendJson(res, 200, {
         employees: db.employees,
-        constraints,
-        schedule: week.schedule,
-        published: !!week.published
+        constraints: m.constraints,
+        schedule: m.schedule,
+        published: !!m.published,
+        deadline: m.deadline || null,
+        adjacent: adjacentContext(monthKey)
       });
     }
 
@@ -443,41 +491,39 @@ async function handleApi(req, res, url) {
     }
 
     if (p === '/api/admin/generate' && method === 'POST') {
-      const { week: weekKey } = await readBody(req);
-      if (!WEEK_RE.test(weekKey || '')) return sendJson(res, 400, { error: 'שבוע לא תקין' });
-      const { schedule, unfilled } = generateSchedule(weekKey);
-      const week = getWeek(weekKey);
-      week.schedule = schedule;
+      const { month: monthKey } = await readBody(req);
+      if (!MONTH_RE.test(monthKey || '')) return sendJson(res, 400, { error: 'חודש לא תקין' });
+      const { schedule, unfilled } = generateMonthSchedule(monthKey);
+      getMonth(monthKey).schedule = schedule;
       saveDb();
       return sendJson(res, 200, { schedule, unfilled });
     }
 
     if (p === '/api/admin/schedule' && method === 'POST') {
-      const { week: weekKey, schedule } = await readBody(req);
-      if (!WEEK_RE.test(weekKey || '')) return sendJson(res, 400, { error: 'שבוע לא תקין' });
-      const week = getWeek(weekKey);
+      const { month: monthKey, schedule } = await readBody(req);
+      if (!MONTH_RE.test(monthKey || '')) return sendJson(res, 400, { error: 'חודש לא תקין' });
       const clean = {};
-      for (let d = 0; d < DAYS; d++) {
+      for (const dk of monthDates(monthKey)) {
         for (const type of SHIFT_TYPES) {
-          const key = `${d}-${type}`;
+          const key = `${dk}-${type}`;
           const ids = Array.isArray(schedule && schedule[key]) ? schedule[key] : [];
           clean[key] = [0, 1].map(i =>
             db.employees.some(e => e.id === ids[i]) ? ids[i] : null);
         }
       }
-      const violations = scheduleViolations(clean);
+      const violations = monthViolations(monthKey, clean);
       if (violations.length) {
         return sendJson(res, 400, { error: 'הסידור מפר את הכללים: ' + violations.join(' • ') });
       }
-      week.schedule = clean;
+      getMonth(monthKey).schedule = clean;
       saveDb();
       return sendJson(res, 200, { ok: true });
     }
 
     if (p === '/api/admin/publish' && method === 'POST') {
-      const { week: weekKey, published } = await readBody(req);
-      if (!WEEK_RE.test(weekKey || '')) return sendJson(res, 400, { error: 'שבוע לא תקין' });
-      getWeek(weekKey).published = !!published;
+      const { month: monthKey, published } = await readBody(req);
+      if (!MONTH_RE.test(monthKey || '')) return sendJson(res, 400, { error: 'חודש לא תקין' });
+      getMonth(monthKey).published = !!published;
       saveDb();
       return sendJson(res, 200, { ok: true });
     }
@@ -497,7 +543,7 @@ async function handleApi(req, res, url) {
       if (!deadline) {
         delete m.deadline;
       } else {
-        if (!WEEK_RE.test(String(deadline))) return sendJson(res, 400, { error: 'תאריך יעד לא תקין' });
+        if (!DATE_RE.test(String(deadline))) return sendJson(res, 400, { error: 'תאריך יעד לא תקין' });
         m.deadline = String(deadline);
       }
       saveDb();
